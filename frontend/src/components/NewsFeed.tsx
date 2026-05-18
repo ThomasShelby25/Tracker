@@ -11,6 +11,194 @@ import { API_BASE } from '@/lib/api';
 import { lookupShodanHost } from '@/lib/shodanClient';
 import type { ShodanHost } from '@/types/shodan';
 
+// ── RTSP Camera Proxy Player ────────────────────────────────────────────────
+const RTSP_PATHS = [
+    { label: 'Generic /1',           value: '/1' },
+    { label: 'Generic /11',          value: '/11' },
+    { label: 'Generic /12',          value: '/12' },
+    { label: 'Hikvision Ch1',        value: '/Streaming/Channels/101' },
+    { label: 'Hikvision Ch2',        value: '/Streaming/Channels/201' },
+    { label: 'Dahua Ch1',            value: '/cam/realmonitor?channel=1&subtype=0' },
+    { label: 'Dahua Ch2',            value: '/cam/realmonitor?channel=2&subtype=0' },
+    { label: 'Generic h264 Main',    value: '/h264Preview_01_main' },
+    { label: 'Generic Live Ch0',     value: '/live/ch00_0' },
+    { label: 'Generic Live Ch1',     value: '/live/ch01_0' },
+    { label: 'Generic Stream0',      value: '/stream0' },
+    { label: 'Generic Stream1',      value: '/stream1' },
+    { label: 'Generic Video1',       value: '/video1' },
+    { label: 'Root path /',          value: '/' },
+];
+
+function ShodanRtspPlayer({ ip, port }: { ip: string; port: number }) {
+    const [rtspPath, setRtspPath] = useState('/1');
+    const [customPath, setCustomPath] = useState('');
+    const [streamUrl, setStreamUrl] = useState<string | null>(null);
+    const [connecting, setConnecting] = useState(false);
+    const [feedError, setFeedError] = useState(false);
+    const [username, setUsername] = useState('');
+    const [password, setPassword] = useState('');
+    const [showCreds, setShowCreds] = useState(false);
+    const imgRef = useRef<HTMLImageElement>(null);
+
+    const activePath = customPath.trim() || rtspPath;
+
+    const buildProxyUrl = () => {
+        const params = new URLSearchParams({
+            ip,
+            port: String(port),
+            path: activePath,
+            username,
+            password,
+        });
+        return `${API_BASE}/api/tools/shodan/stream/v2?${params.toString()}`;
+    };
+
+    const handleConnect = () => {
+        setFeedError(false);
+        setConnecting(true);
+        setStreamUrl(buildProxyUrl());
+        // Give the backend 6 seconds to connect; if the img fires onError before that, we'll catch it
+        setTimeout(() => setConnecting(false), 6000);
+    };
+
+    const handleDisconnect = () => {
+        setStreamUrl(null);
+        setConnecting(false);
+        setFeedError(false);
+    };
+
+    return (
+        <div className="mt-3 border border-cyan-900/60 bg-black/60" style={{ borderRadius: 4 }}>
+            {/* Header */}
+            <div className="flex items-center justify-between px-2 py-1.5 border-b border-cyan-900/40 bg-cyan-950/20">
+                <span className="text-[10px] font-mono tracking-[0.2em] text-cyan-400 font-bold">
+                    📡 TARGET OPTICS
+                </span>
+                <span className="text-[9px] font-mono text-cyan-700 tracking-widest">
+                    RTSP → MJPEG PROXY
+                </span>
+            </div>
+
+            {/* Controls */}
+            <div className="p-2 flex flex-col gap-1.5">
+                {/* Path selector */}
+                <div className="flex items-center gap-1.5">
+                    <select
+                        value={rtspPath}
+                        onChange={e => { setRtspPath(e.target.value); setCustomPath(''); }}
+                        className="flex-1 bg-black border border-cyan-900/50 text-[10px] font-mono text-cyan-300 px-1.5 py-1 rounded-none"
+                        style={{ outline: 'none' }}
+                    >
+                        {RTSP_PATHS.map(p => (
+                            <option key={p.value} value={p.value}>{p.label}</option>
+                        ))}
+                    </select>
+                </div>
+
+                {/* Custom path override */}
+                <input
+                    type="text"
+                    placeholder="Custom path e.g. /Streaming/Channels/101"
+                    value={customPath}
+                    onChange={e => setCustomPath(e.target.value)}
+                    className="w-full bg-black border border-cyan-900/40 text-[10px] font-mono text-cyan-200 px-1.5 py-1 placeholder-cyan-900"
+                    style={{ outline: 'none' }}
+                />
+
+                {/* Credentials toggle */}
+                <button
+                    onClick={() => setShowCreds(v => !v)}
+                    className="text-left text-[9px] font-mono text-cyan-700 hover:text-cyan-400 transition-colors"
+                >
+                    {showCreds ? '▼' : '▶'} CREDENTIALS (optional)
+                </button>
+                {showCreds && (
+                    <div className="flex gap-1.5">
+                        <input
+                            type="text"
+                            placeholder="Username"
+                            value={username}
+                            onChange={e => setUsername(e.target.value)}
+                            className="flex-1 bg-black border border-cyan-900/40 text-[10px] font-mono text-cyan-200 px-1.5 py-1 placeholder-cyan-900"
+                            style={{ outline: 'none' }}
+                        />
+                        <input
+                            type="password"
+                            placeholder="Password"
+                            value={password}
+                            onChange={e => setPassword(e.target.value)}
+                            className="flex-1 bg-black border border-cyan-900/40 text-[10px] font-mono text-cyan-200 px-1.5 py-1 placeholder-cyan-900"
+                            style={{ outline: 'none' }}
+                        />
+                    </div>
+                )}
+
+                {/* Connect / Disconnect */}
+                <div className="flex gap-1.5 mt-0.5">
+                    {!streamUrl ? (
+                        <button
+                            onClick={handleConnect}
+                            disabled={connecting}
+                            className="flex-1 py-1.5 text-[10px] font-mono font-bold tracking-[0.2em] bg-cyan-950/60 border border-cyan-500/50 text-cyan-300 hover:bg-cyan-900/60 hover:border-cyan-400 transition-all disabled:opacity-50"
+                        >
+                            {connecting ? '◌ CONNECTING...' : '▶ CONNECT'}
+                        </button>
+                    ) : (
+                        <button
+                            onClick={handleDisconnect}
+                            className="flex-1 py-1.5 text-[10px] font-mono font-bold tracking-[0.2em] bg-red-950/40 border border-red-500/40 text-red-400 hover:bg-red-900/60 transition-all"
+                        >
+                            ■ DISCONNECT
+                        </button>
+                    )}
+                </div>
+            </div>
+
+            {/* Video Feed */}
+            {streamUrl && (
+                <div className="relative border-t border-cyan-900/40 bg-black" style={{ minHeight: 180 }}>
+                    {/* REC badge */}
+                    <div className="absolute top-2 left-2 z-10 text-[9px] font-mono text-cyan-400 bg-black/70 px-1.5 py-0.5 tracking-widest">
+                        ● REC · {ip}:{port}
+                    </div>
+
+                    {feedError ? (
+                        <div className="flex flex-col items-center justify-center h-44 text-[10px] font-mono text-red-400/70 tracking-widest gap-2">
+                            <span>⚠ FEED UNAVAILABLE</span>
+                            <span className="text-[9px] text-red-900">camera offline or path incorrect</span>
+                            <button
+                                onClick={() => { setFeedError(false); setStreamUrl(buildProxyUrl() + `&_t=${Date.now()}`); }}
+                                className="mt-1 px-3 py-1 text-[9px] border border-cyan-900/50 text-cyan-700 hover:text-cyan-400 hover:border-cyan-500 transition-all font-mono"
+                            >
+                                RETRY
+                            </button>
+                        </div>
+                    ) : (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                            ref={imgRef}
+                            key={streamUrl}
+                            src={streamUrl}
+                            alt="RTSP Live Feed"
+                            onError={() => { setFeedError(true); setConnecting(false); }}
+                            onLoad={() => setConnecting(false)}
+                            style={{
+                                width: '100%',
+                                display: 'block',
+                                filter: 'contrast(1.1) saturate(0.85)',
+                                imageRendering: 'auto',
+                            }}
+                        />
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+// ────────────────────────────────────────────────────────────────────────────
+
+
+
 // Format time from pubish string "Tue, 24 Feb 2026 15:30:00 GMT" to "15:30"
 function formatTime(pubDate: string) {
     try {
@@ -547,10 +735,10 @@ function NewsFeedInner({ selectedEntity, regionDossier, regionDossierLoading, on
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">SEEN</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.timestamp || host.services?.[0]?.timestamp || 'UNKNOWN'}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">LOCATION</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.location_label || host.country_name || 'UNMAPPED'}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">COORDS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.lat != null && host.lng != null ? `${Number(host.lat).toFixed(4)}, ${Number(host.lng).toFixed(4)}` : 'UNMAPPED'}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">HOSTNAMES</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.hostnames?.length ? host.hostnames.join(', ') : 'NONE'}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">DOMAINS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.domains?.length ? host.domains.join(', ') : 'NONE'}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">TAGS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.tags?.length ? host.tags.join(', ') : 'NONE'}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">VULNS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.vulns?.length ? host.vulns.join(', ') : 'NONE'}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">HOSTNAMES</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{Array.isArray(host.hostnames) && host.hostnames.length ? host.hostnames.join(', ') : 'NONE'}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">DOMAINS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{Array.isArray(host.domains) && host.domains.length ? host.domains.join(', ') : 'NONE'}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">TAGS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{Array.isArray(host.tags) && host.tags.length ? host.tags.join(', ') : 'NONE'}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">VULNS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{Array.isArray(host.vulns) && host.vulns.length ? host.vulns.join(', ') : 'NONE'}</span></div>
                     {Array.isArray(host.ports) && host.ports.length > 0 && (
                         <div className="flex justify-between"><span className="text-[var(--text-muted)]">ALL PORTS</span><span className="text-[var(--text-primary)] text-right max-w-[190px]">{host.ports.slice(0, 20).join(', ')}</span></div>
                     )}
@@ -591,6 +779,11 @@ function NewsFeedInner({ selectedEntity, regionDossier, regionDossierLoading, on
                             <span className="text-green-400 font-bold">&gt;_ BANNER: </span>
                             {host.data_snippet}
                         </div>
+                    )}
+
+                    {/* ── TARGET OPTICS: RTSP Video Proxy Player ── */}
+                    {(host.port === 554 || (Array.isArray(host.ports) && host.ports.includes(554))) && (
+                        <ShodanRtspPlayer ip={host.ip} port={host.port || 554} />
                     )}
                 </div>
             </motion.div>

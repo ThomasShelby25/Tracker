@@ -1,9 +1,10 @@
 import asyncio
 import logging
 import math
-from typing import Any
+import threading
+from typing import Any, Generator
 from fastapi import APIRouter, Request, Query, Depends, HTTPException, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from limiter import limiter
 from auth import require_admin, require_local_operator
@@ -301,3 +302,180 @@ async def api_uw_flow(request: Request):
         return fetch_defense_quotes()
     except FinnhubConnectorError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+# ─── RTSP Camera Proxy ────────────────────────────────────────────────────────
+# Captures RTSP video from an exposed IP camera using OpenCV and streams it
+# to the browser as an MJPEG stream. No data is saved to disk.
+
+_RTSP_COMMON_PATHS = [
+    "/{ch}",
+    "/h264Preview_01_main",
+    "/Streaming/Channels/{ch}01",
+    "/cam/realmonitor?channel={ch}&subtype=0",
+    "/live/ch0{ch}_0",
+    "/video{ch}",
+    "/stream{ch}",
+    "/11",
+    "/12",
+]
+
+
+def _build_rtsp_url(ip: str, port: int, path: str, username: str, password: str, channel: int) -> str:
+    """Construct a full RTSP URL, substituting channel placeholders."""
+    resolved_path = path.replace("{ch}", str(channel))
+    if not resolved_path.startswith("/"):
+        resolved_path = "/" + resolved_path
+    if username and password:
+        return f"rtsp://{username}:{password}@{ip}:{port}{resolved_path}"
+    return f"rtsp://{ip}:{port}{resolved_path}"
+
+
+def _mjpeg_frame_generator(rtsp_url: str, max_frames: int = 1800) -> Generator[bytes, None, None]:
+    """Open an RTSP stream with OpenCV and yield MJPEG-encoded frames."""
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        yield b"--frame\r\nContent-Type: text/plain\r\n\r\nopencv not installed\r\n"
+        return
+
+    cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000)
+    cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+
+    if not cap.isOpened():
+        cap.release()
+        return
+
+    frame_count = 0
+    try:
+        while frame_count < max_frames:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            # Downscale to 854×480 for faster streaming while keeping picture quality
+            h, w = frame.shape[:2]
+            if w > 854:
+                scale = 854 / w
+                frame = cv2.resize(frame, (854, int(h * scale)), interpolation=cv2.INTER_LINEAR)
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if not ok:
+                continue
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n"
+                + buf.tobytes()
+                + b"\r\n"
+            )
+            frame_count += 1
+    finally:
+        cap.release()
+
+
+@router.get("/api/tools/shodan/stream", dependencies=[Depends(require_local_operator)])
+@limiter.limit("6/minute")
+async def api_shodan_rtsp_stream(
+    request: Request,
+    ip: str = Query(..., description="Target IP address"),
+    port: int = Query(554, ge=1, le=65535, description="RTSP port"),
+    path: str = Query("/1", description="RTSP stream path"),
+    username: str = Query("", description="Optional camera username"),
+    password: str = Query("", description="Optional camera password"),
+    channel: int = Query(1, ge=1, le=32, description="Camera channel number"),
+):
+    """
+    RTSP → MJPEG proxy endpoint.
+    Connects to the target IP camera, captures video frames, and streams them
+    to the browser as a multipart/x-mixed-replace MJPEG stream.
+    No video data is written to disk at any point.
+    """
+    rtsp_url = _build_rtsp_url(ip, port, path, username, password, channel)
+    logger.info("RTSP proxy connecting: %s (path=%s)", ip, path)
+
+    def stream():
+        yield from _mjpeg_frame_generator(rtsp_url)
+
+    return StreamingResponse(
+        asyncio.to_thread(lambda: None) and None or (
+            # Run the blocking generator in a thread so we don't block the event loop
+            (lambda: _mjpeg_frame_generator(rtsp_url))()
+        ),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+# Use a cleaner async wrapper for the blocking generator
+@router.get("/api/tools/shodan/stream/v2", dependencies=[Depends(require_local_operator)])
+@limiter.limit("6/minute")
+async def api_shodan_rtsp_stream_v2(
+    request: Request,
+    ip: str = Query(..., description="Target IP address"),
+    port: int = Query(554, ge=1, le=65535),
+    path: str = Query("/1"),
+    username: str = Query(""),
+    password: str = Query(""),
+    channel: int = Query(1, ge=1, le=32),
+):
+    """
+    RTSP → MJPEG proxy endpoint (async-safe version).
+    Uses a thread queue to push encoded JPEG frames without blocking the event loop.
+    """
+    import queue as _queue
+
+    rtsp_url = _build_rtsp_url(ip, port, path, username, password, channel)
+    logger.info("RTSP proxy v2 connecting: %s:%d%s", ip, port, path)
+
+    frame_queue: _queue.Queue = _queue.Queue(maxsize=5)
+    sentinel = object()
+
+    def _capture_thread():
+        try:
+            import cv2  # type: ignore
+            cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000)
+            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+            if not cap.isOpened():
+                return
+            for _ in range(1800):
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                h, w = frame.shape[:2]
+                if w > 854:
+                    scale = 854 / w
+                    frame = cv2.resize(frame, (854, int(h * scale)), interpolation=cv2.INTER_LINEAR)
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+                if ok:
+                    try:
+                        frame_queue.put(buf.tobytes(), timeout=2)
+                    except _queue.Full:
+                        pass
+            cap.release()
+        except Exception:
+            logger.exception("RTSP capture thread error")
+        finally:
+            frame_queue.put(sentinel)
+
+    t = threading.Thread(target=_capture_thread, daemon=True)
+    t.start()
+
+    async def _async_generator():
+        loop = asyncio.get_event_loop()
+        while True:
+            item = await loop.run_in_executor(None, frame_queue.get)
+            if item is sentinel:
+                break
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n"
+                + item
+                + b"\r\n"
+            )
+
+    return StreamingResponse(
+        _async_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
