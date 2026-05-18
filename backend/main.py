@@ -1,6 +1,13 @@
-﻿import os
+import os
 from dotenv import load_dotenv
-load_dotenv()
+
+# Find .env in the parent workspace root relative to backend/main.py
+_root_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
+if os.path.exists(_root_env):
+    load_dotenv(_root_env)
+else:
+    load_dotenv()
+
 
 import time
 import logging

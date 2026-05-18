@@ -25,7 +25,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+# Find .env in the grandparent workspace root relative to backend/services/data_fetcher.py
+_root_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env")
+if os.path.exists(_root_env):
+    load_dotenv(_root_env)
+else:
+    load_dotenv()
+
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from datetime import datetime
